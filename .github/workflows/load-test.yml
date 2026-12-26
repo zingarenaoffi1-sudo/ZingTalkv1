@@ -1,24 +1,49 @@
-name: Run Server Load Test (Cloud)
+name: Run Server Load Test (Multi-IP Matrix)
 
 on:
   workflow_dispatch:
     inputs:
       users:
-        description: 'Total requests / virtual users to run (starts at 1000, max 40000)'
+        description: 'Total virtual requests across ALL IPs (default 1000, safe max 200000)'
         required: true
         default: '1000'
+      matrix_runners:
+        description: 'How many parallel GitHub runner IPs to use (Free plan max = 20)'
+        required: true
+        default: '1'
+        type: choice
+        options:
+          - '1'
+          - '2'
+          - '4'
+          - '5'
+          - '10'
+          - '20'
+      test_mode:
+        description: 'Scenario profile (full / login_only / ramp_stress)'
+        required: true
+        default: 'full'
+        type: choice
+        options:
+          - 'full'
+          - 'login_only'
+          - 'ramp_stress'
       ramp_rate:
-        description: 'Dispatch speed in requests per second (1000 = 1k req/s)'
+        description: 'Peak requests per second PER runner (1000 = 1k req/s per IP)'
         required: true
         default: '1000'
       batch_size:
-        description: 'Simultaneous sockets per wave (1000 keeps 909 MB EC2 RAM safe during 40k runs)'
+        description: 'Simultaneous live sockets per wave PER runner (10-2000)'
         required: true
         default: '1000'
       hold_seconds:
-        description: 'Seconds to hold connections live (for single-wave inspection)'
+        description: 'How many seconds each wave stays connected (1-120s)'
         required: true
         default: '15'
+      max_error_pct:
+        description: 'Circuit breaker: auto-stop runner if error % hits this (0 = off, e.g. 25)'
+        required: true
+        default: '25'
       test_calls:
         description: 'Also simulate paired video call signaling + ephemeral chat?'
         required: true
@@ -28,15 +53,90 @@ on:
           - 'true'
           - 'false'
       target_url:
-        description: 'ZingTalk Server URL'
+        description: 'Server URL (default ZingTalk; add new servers in secret LOAD_TEST_ALLOWED_HOSTS)'
         required: true
         default: 'https://zingtalk.duckdns.org'
 
 jobs:
+  plan:
+    name: Pre-Flight & Matrix Plan
+    runs-on: ubuntu-latest
+    outputs:
+      runners_json: ${{ steps.build.outputs.runners_json }}
+      matrix_runners: ${{ steps.build.outputs.matrix_runners }}
+      total_users: ${{ steps.build.outputs.total_users }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Validate Target, Pre-Flight Check & Build Plan
+        id: build
+        env:
+          INPUT_URL: ${{ github.event.inputs.target_url }}
+          INPUT_USERS: ${{ github.event.inputs.users }}
+          INPUT_RUNNERS: ${{ github.event.inputs.matrix_runners }}
+          INPUT_RAMP: ${{ github.event.inputs.ramp_rate }}
+          INPUT_MODE: ${{ github.event.inputs.test_mode }}
+          INPUT_BREAKER: ${{ github.event.inputs.max_error_pct }}
+          LOAD_TEST_ALLOWED_HOSTS: ${{ secrets.LOAD_TEST_ALLOWED_HOSTS }}
+          LOAD_TEST_SECRET: ${{ secrets.LOAD_TEST_TOKEN }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const { isTargetAllowed, getAllowedHosts, MAX_TOTAL_REQUESTS, MAX_MATRIX_RUNNERS } = require("./scripts/load-test.js");
+
+            const targetUrl = String(process.env.INPUT_URL || "").trim().replace(/\/+$/, "");
+            if (!isTargetAllowed(targetUrl)) {
+              console.error(`[BLOCKED] "${targetUrl}" is not allowed.`);
+              console.error(`Allowed hosts: ${Array.from(getAllowedHosts()).join(", ")}`);
+              console.error("Tip: To test a new server you own, add its hostname to GitHub Settings -> Secrets -> LOAD_TEST_ALLOWED_HOSTS (comma-separated).");
+              process.exit(1);
+            }
+
+            const rawUsers = parseInt(process.env.INPUT_USERS || "1000", 10);
+            const rawRunners = parseInt(process.env.INPUT_RUNNERS || "1", 10);
+            const rawRamp = parseInt(process.env.INPUT_RAMP || "1000", 10);
+            const totalUsers = Math.max(2, Math.min(MAX_TOTAL_REQUESTS, Number.isFinite(rawUsers) ? rawUsers : 1000));
+            const runners = Math.max(1, Math.min(MAX_MATRIX_RUNNERS, Number.isFinite(rawRunners) ? rawRunners : 1));
+            const ramp = Math.max(1, Math.min(5000, Number.isFinite(rawRamp) ? rawRamp : 1000));
+            const list = Array.from({ length: runners }, (_, i) => i + 1);
+
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `runners_json=${JSON.stringify(list)}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `matrix_runners=${runners}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `total_users=${totalUsers}\n`);
+
+            console.log(`Target URL       : ${targetUrl}`);
+            console.log(`Scenario Profile : ${process.env.INPUT_MODE}`);
+            console.log(`Circuit Breaker  : ${process.env.INPUT_BREAKER}%`);
+            console.log(`Bypass Secret    : ${process.env.LOAD_TEST_SECRET ? "Configured" : "Not set (optional)"}`);
+            console.log(`Matrix Plan      : ${totalUsers} total requests across ${runners} parallel IP runner(s) (~${Math.ceil(totalUsers / runners)} req/runner, peak ~${runners * ramp} req/s combined).`);
+
+            (async () => {
+              const t0 = Date.now();
+              try {
+                const res = await fetch(targetUrl, { method: "GET", signal: AbortSignal.timeout(10000) });
+                console.log(`[Pre-Flight OK] Server responded HTTP ${res.status} in ${Date.now() - t0}ms.`);
+              } catch (err) {
+                console.warn(`[Pre-Flight Warning] Could not reach ${targetUrl} via HTTP GET (${err.message}). Proceeding to WebSocket test anyway.`);
+              }
+            })();
+          '
+
   load-test:
-    name: Simulate ZingTalk Guests & Calls (1k - 40k)
+    name: Runner #${{ matrix.runner }} (${{ needs.plan.outputs.matrix_runners }} IPs)
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        runner: ${{ fromJSON(needs.plan.outputs.runners_json) }}
 
     steps:
       - name: Checkout Code
@@ -50,13 +150,139 @@ jobs:
       - name: Install Socket.IO Client
         run: npm install --no-audit --no-fund socket.io-client
 
-      - name: Run Cloud Load Test
+      - name: Run Multi-IP Load Test Slice
         env:
           TARGET_URL: ${{ github.event.inputs.target_url }}
-          LOAD_USERS: ${{ github.event.inputs.users }}
+          LOAD_USERS: ${{ needs.plan.outputs.total_users }}
+          MATRIX_RUNNERS: ${{ needs.plan.outputs.matrix_runners }}
+          RUNNER_INDEX: ${{ matrix.runner }}
+          TEST_MODE: ${{ github.event.inputs.test_mode }}
           RAMP_RATE: ${{ github.event.inputs.ramp_rate }}
           BATCH_SIZE: ${{ github.event.inputs.batch_size }}
           HOLD_SECONDS: ${{ github.event.inputs.hold_seconds }}
+          MAX_ERROR_PCT: ${{ github.event.inputs.max_error_pct }}
           TEST_CALLS: ${{ github.event.inputs.test_calls }}
+          LOAD_TEST_ALLOWED_HOSTS: ${{ secrets.LOAD_TEST_ALLOWED_HOSTS }}
           LOAD_TEST_SECRET: ${{ secrets.LOAD_TEST_TOKEN }}
+          RUNNER_SUMMARY_FILE: runner-summary-${{ matrix.runner }}.json
         run: node scripts/load-test.js
+
+      - name: Upload Runner Summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-test-runner-${{ matrix.runner }}
+          path: runner-summary-${{ matrix.runner }}.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  summary:
+    name: Combined Matrix Report
+    needs: [plan, load-test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Runner Summaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: load-test-runner-*
+          path: summaries
+          merge-multiple: true
+
+      - name: Publish Combined Report & Export JSON
+        env:
+          TOTAL_TARGET: ${{ needs.plan.outputs.total_users }}
+          MATRIX_RUNNERS: ${{ needs.plan.outputs.matrix_runners }}
+          TEST_MODE: ${{ github.event.inputs.test_mode }}
+          TARGET_URL: ${{ github.event.inputs.target_url }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const dir = "summaries";
+            const files = fs.existsSync(dir)
+              ? fs.readdirSync(dir).filter(f => f.endsWith(".json")).sort()
+              : [];
+
+            const rows = files
+              .map(f => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")))
+              .sort((a, b) => (a.runnerIndex || 0) - (b.runnerIndex || 0));
+
+            const dispatched = rows.reduce((s, r) => s + (r.dispatched || 0), 0);
+            const ok = rows.reduce((s, r) => s + (r.loginSuccessCount || 0), 0);
+            const fail = rows.reduce((s, r) => s + (r.connectFailures || 0), 0);
+            const chats = rows.reduce((s, r) => s + (r.chatsDelivered || 0), 0);
+            const callsOk = rows.reduce((s, r) => s + (r.callsCompleted || 0), 0);
+            const callsTotal = rows.reduce((s, r) => s + (r.totalPairsAttempted || 0), 0);
+            const totalRps = rows.reduce((s, r) => s + (r.effectiveRps || 0), 0);
+            const breakers = rows.filter(r => r.circuitBreakerTripped).length;
+            const minLat = rows.length ? Math.min(...rows.map(r => r.minLatencyMs || 0)) : 0;
+            const avgLat = rows.length ? Math.round(rows.reduce((s, r) => s + (r.avgLatencyMs || 0), 0) / rows.length) : 0;
+            const p50Lat = rows.length ? Math.round(rows.reduce((s, r) => s + (r.p50LatencyMs || 0), 0) / rows.length) : 0;
+            const maxP95 = rows.length ? Math.max(...rows.map(r => r.p95LatencyMs || 0)) : 0;
+            const maxP99 = rows.length ? Math.max(...rows.map(r => r.p99LatencyMs || 0)) : 0;
+            const maxLat = rows.length ? Math.max(...rows.map(r => r.maxLatencyMs || 0)) : 0;
+            const pct = dispatched > 0 ? Math.round((ok / dispatched) * 100) : 0;
+
+            const combined = {
+              timestamp: new Date().toISOString(),
+              targetUrl: process.env.TARGET_URL,
+              testMode: process.env.TEST_MODE,
+              matrixRunners: Number(process.env.MATRIX_RUNNERS),
+              runnersReported: rows.length,
+              targetRequests: Number(process.env.TOTAL_TARGET),
+              dispatched,
+              loginSuccessCount: ok,
+              connectFailures: fail,
+              successRatePct: pct,
+              combinedEffectiveRps: totalRps,
+              latencyMs: { min: minLat, avg: avgLat, p50: p50Lat, p95: maxP95, p99: maxP99, max: maxLat },
+              chatsDelivered: chats,
+              callsCompleted: callsOk,
+              totalPairsAttempted: callsTotal,
+              circuitBreakersTripped: breakers,
+              runners: rows
+            };
+            fs.writeFileSync("combined-load-test-report.json", JSON.stringify(combined, null, 2), "utf8");
+
+            const perRunnerLines = rows.map(r =>
+              `| #${r.runnerIndex} | ${r.dispatched} | ${r.loginSuccessCount} (${r.successRatePct}%) | ${r.connectFailures} | ${r.effectiveRps || 0} | ${r.avgLatencyMs} / ${r.p95LatencyMs} / ${r.p99LatencyMs || 0} ms | ${r.circuitBreakerTripped ? "TRIPPED" : "OK"} |`
+            );
+
+            const lines = [
+              "## ZingTalk Multi-IP Matrix Load Test Report",
+              "",
+              "| Metric | Value |",
+              "| --- | --- |",
+              `| Target Server | ${process.env.TARGET_URL} |`,
+              `| Scenario Profile | ${process.env.TEST_MODE} |`,
+              `| Matrix Runners (Distinct IPs) | ${process.env.MATRIX_RUNNERS} (${rows.length} reported) |`,
+              `| Target / Dispatched | ${process.env.TOTAL_TARGET} / ${dispatched} |`,
+              `| Guest Logins OK | ${ok} (${pct}%) |`,
+              `| Failures / Timeouts | ${fail} |`,
+              `| Combined Throughput | ~${totalRps} req/s |`,
+              `| Latency (min / avg / p50) | ${minLat} / ${avgLat} / ${p50Lat} ms |`,
+              `| Peak Latency (p95 / p99 / max) | ${maxP95} / ${maxP99} / ${maxLat} ms |`,
+              `| Chats Delivered | ${chats} |`,
+              `| Call Handshakes OK | ${callsOk} / ${callsTotal} pairs |`,
+              `| Circuit Breakers Tripped | ${breakers} |`,
+              "",
+              "### Per-Runner Breakdown",
+              "| Runner | Dispatched | OK | Failures | req/s | Avg / P95 / P99 | Breaker |",
+              "| --- | --- | --- | --- | --- | --- | --- |",
+              ...perRunnerLines
+            ];
+            const out = lines.join("\n") + "\n";
+            console.log(out);
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, out);
+            }
+          '
+
+      - name: Upload Combined JSON Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: combined-load-test-report
+          path: combined-load-test-report.json
+          retention-days: 30

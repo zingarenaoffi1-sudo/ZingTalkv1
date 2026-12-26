@@ -1,21 +1,45 @@
 #!/usr/bin/env node
 /**
- * ZingTalk Cloud Load-Test Runner (GitHub Actions / CLI)
+ * ZingTalk Multi-IP Matrix Cloud Load-Test Runner (GitHub Actions / CLI)
  *
- * Upgraded capabilities:
- * - Default start: 1,000 requests at 1,000 req/s (1k in 1 second)
- * - Configurable max: up to 40,000 (40k) total requests across rolling safe waves
- * - Supports custom secret header `X-Load-Test-Secret` (from LOAD_TEST_SECRET / LOAD_TEST_TOKEN)
- *   for AWS WAF bypass + app-level burst bypass
+ * Pro SRE features:
+ * - Multi-IP GitHub Actions Matrix support (1 to 20 concurrent ubuntu-latest runners)
+ * - Dynamic owned-server support via `LOAD_TEST_ALLOWED_HOSTS` secret (comma-separated hosts)
+ *   so you can test new servers safely without editing code or exposing arbitrary targets
+ * - Safe ceiling: up to 200,000 total requests across rolling waves & runners
+ *   (strictly capped & host-restricted to prevent GitHub AUP / DDoS abuse)
+ * - Scenario profiles (`TEST_MODE`: `full`, `login_only`, `ramp_stress`)
+ * - Auto-abort circuit breaker (`MAX_ERROR_PCT`: stops waves if failure rate spikes)
+ * - Rich latency percentiles (Avg, P50, P95, P99), throughput (req/s), & JSON report output
  * - Zero Firestore writes & zero fake lifetime users via `ephemeralLoadTest: true`
  */
 
+const fs = require('fs');
 const { io } = require('socket.io-client');
+
+const MAX_TOTAL_REQUESTS = 200000;
+const MAX_MATRIX_RUNNERS = 20;
+const MAX_RATE_PER_SEC = 5000;
+const MAX_BATCH_SIZE = 2000;
+const MAX_HOLD_SECONDS = 120;
+
+const VALID_TEST_MODES = Object.freeze(['full', 'login_only', 'ramp_stress']);
+
+const DEFAULT_ALLOWED_HOSTS = Object.freeze([
+    'zingtalk.duckdns.org',
+    'localhost',
+    '127.0.0.1'
+]);
 
 function parsePositiveInt(raw, fallback, min, max) {
     const n = parseInt(String(raw ?? ''), 10);
     if (!Number.isFinite(n)) return fallback;
     return Math.max(min, Math.min(max, n));
+}
+
+function normalizeTestMode(raw) {
+    const clean = String(raw || 'full').trim().toLowerCase();
+    return VALID_TEST_MODES.includes(clean) ? clean : 'full';
 }
 
 function sleep(ms) {
@@ -28,14 +52,123 @@ function percentile(sortedNums, p) {
     return Math.round(sortedNums[idx]);
 }
 
-function computeLoadWavePlan({ totalRequests = 1000, ratePerSec = 1000, batchSize = 1000 } = {}) {
-    const safeTotal = parsePositiveInt(totalRequests, 1000, 2, 40000);
-    const safeRate = parsePositiveInt(ratePerSec, 1000, 1, 5000);
-    const safeBatch = parsePositiveInt(batchSize, 1000, 10, 2000);
+function computeLatencyStats(latenciesMs = []) {
+    if (!latenciesMs.length) {
+        return { minMs: 0, avgMs: 0, p50Ms: 0, p95Ms: 0, p99Ms: 0, maxMs: 0 };
+    }
+    const sorted = [...latenciesMs].sort((a, b) => a - b);
+    const sum = sorted.reduce((acc, v) => acc + v, 0);
+    return {
+        minMs: Math.round(sorted[0]),
+        avgMs: Math.round(sum / sorted.length),
+        p50Ms: percentile(sorted, 50),
+        p95Ms: percentile(sorted, 95),
+        p99Ms: percentile(sorted, 99),
+        maxMs: Math.round(sorted[sorted.length - 1])
+    };
+}
+
+function getAllowedHosts(extraHostsEnv = process.env.LOAD_TEST_ALLOWED_HOSTS) {
+    const allowed = new Set(DEFAULT_ALLOWED_HOSTS);
+    if (extraHostsEnv && typeof extraHostsEnv === 'string') {
+        for (const item of extraHostsEnv.split(',')) {
+            const raw = item.trim().toLowerCase();
+            if (!raw) continue;
+            // Accept either bare hostnames ("new.example.com") or full URLs ("https://new.example.com")
+            let host = raw;
+            if (raw.includes('://')) {
+                try {
+                    host = new URL(raw).hostname.toLowerCase();
+                } catch (_) {
+                    continue;
+                }
+            } else {
+                host = raw.split('/')[0].split(':')[0].trim();
+            }
+            if (host && host !== '*') {
+                allowed.add(host);
+            }
+        }
+    }
+    return allowed;
+}
+
+function isTargetAllowed(targetUrl, extraHostsEnv = process.env.LOAD_TEST_ALLOWED_HOSTS) {
+    try {
+        const parsed = new URL(String(targetUrl || '').trim());
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+            return false;
+        }
+        const host = parsed.hostname.toLowerCase();
+        return getAllowedHosts(extraHostsEnv).has(host);
+    } catch (_) {
+        return false;
+    }
+}
+
+function computeMatrixRunnerShare({ totalRequests = 1000, matrixRunners = 1, runnerIndex = 1 } = {}) {
+    const safeTotal = parsePositiveInt(totalRequests, 1000, 2, MAX_TOTAL_REQUESTS);
+    const safeRunners = parsePositiveInt(matrixRunners, 1, 1, MAX_MATRIX_RUNNERS);
+    const safeIndex = parsePositiveInt(runnerIndex, 1, 1, safeRunners);
+
+    const baseShare = Math.floor(safeTotal / safeRunners);
+    const remainder = safeTotal % safeRunners;
+    const count = baseShare + (safeIndex <= remainder ? 1 : 0);
+
+    let indexOffset = 0;
+    for (let r = 1; r < safeIndex; r++) {
+        indexOffset += baseShare + (r <= remainder ? 1 : 0);
+    }
+
+    return {
+        totalRequests: safeTotal,
+        matrixRunners: safeRunners,
+        runnerIndex: safeIndex,
+        count,
+        indexOffset
+    };
+}
+
+function getWaveRateForStep({ waveNumber = 1, waveCount = 1, baseRatePerSec = 1000, testMode = 'full' } = {}) {
+    const safeRate = parsePositiveInt(baseRatePerSec, 1000, 1, MAX_RATE_PER_SEC);
+    if (normalizeTestMode(testMode) !== 'ramp_stress' || waveCount <= 1) {
+        return safeRate;
+    }
+    // Progressive ramp from 25% -> 100% across waves to pinpoint server breaking point
+    const progress = (Math.max(1, waveNumber) - 1) / Math.max(1, waveCount - 1);
+    const factor = 0.25 + (0.75 * Math.min(1, progress));
+    return Math.max(1, Math.round(safeRate * factor));
+}
+
+function shouldTripCircuitBreaker({
+    attempted = 0,
+    failures = 0,
+    maxErrorPct = 0,
+    minSamples = 100
+} = {}) {
+    const threshold = Number(maxErrorPct);
+    if (!Number.isFinite(threshold) || threshold <= 0 || threshold >= 100) {
+        return false;
+    }
+    if (attempted < minSamples) return false;
+    const errorPct = (failures / attempted) * 100;
+    return errorPct >= threshold;
+}
+
+function computeLoadWavePlan({
+    totalRequests = 1000,
+    ratePerSec = 1000,
+    batchSize = 1000,
+    startIndexOffset = 0
+} = {}) {
+    const safeTotal = parsePositiveInt(totalRequests, 1000, 1, MAX_TOTAL_REQUESTS);
+    const safeRate = parsePositiveInt(ratePerSec, 1000, 1, MAX_RATE_PER_SEC);
+    const safeBatch = parsePositiveInt(batchSize, 1000, 10, MAX_BATCH_SIZE);
+    const safeOffset = Math.max(0, parseInt(String(startIndexOffset ?? 0), 10) || 0);
 
     const waves = [];
     let remaining = safeTotal;
-    let indexOffset = 0;
+    let indexOffset = safeOffset;
     while (remaining > 0) {
         const count = Math.min(remaining, safeBatch);
         waves.push({
@@ -63,6 +196,7 @@ async function runWave({
     testCalls,
     targetUrl,
     extraHeaders,
+    runnerIndex,
     globalCounters
 }) {
     const spawnClient = (index) => new Promise((resolve) => {
@@ -91,7 +225,7 @@ async function runWave({
 
         sock.on('connect', () => {
             sock.emit('login_user', {
-                name: `LoadTest_${index + 1}`,
+                name: `LoadTest_R${runnerIndex}_${index + 1}`,
                 isGuest: true,
                 isAnonymous: true,
                 isNativeApp: false,
@@ -143,12 +277,11 @@ async function runWave({
         });
     });
 
-    // Tick every 50ms to faithfully deliver ratePerSec (e.g., 1000/sec = 50 clients every 50ms)
     const tickMs = 50;
     const perTick = Math.max(1, Math.ceil((ratePerSec * tickMs) / 1000));
     const pending = [];
 
-    console.log(`[Wave ${wave.waveNumber}] Dispatching ${wave.count} sockets at ~${ratePerSec} req/s...`);
+    console.log(`[Runner ${runnerIndex} | Wave ${wave.waveNumber}] Dispatching ${wave.count} sockets at ~${ratePerSec} req/s...`);
     const dispatchStart = Date.now();
     for (let i = 0; i < wave.count; i += perTick) {
         const chunkEnd = Math.min(wave.count, i + perTick);
@@ -159,10 +292,12 @@ async function runWave({
             await sleep(tickMs);
         }
     }
-    const dispatchElapsed = Date.now() - dispatchStart;
-    console.log(`[Wave ${wave.waveNumber}] Dispatched ${wave.count} requests in ${dispatchElapsed}ms. Waiting for acknowledgements...`);
+    const dispatchElapsed = Math.max(1, Date.now() - dispatchStart);
+    globalCounters.totalDispatchMs += dispatchElapsed;
+    console.log(`[Runner ${runnerIndex} | Wave ${wave.waveNumber}] Dispatched ${wave.count} requests in ${dispatchElapsed}ms. Waiting for acknowledgements...`);
 
     const settledClients = await Promise.all(pending);
+    globalCounters.dispatchedCount += wave.count;
     const activeClients = settledClients.filter((c) => c.ok && c.uid);
 
     if (testCalls && activeClients.length >= 2) {
@@ -184,18 +319,18 @@ async function runWave({
 
             caller.socket.emit('send_message', {
                 senderUid: caller.uid,
-                senderName: `LoadTest_${caller.index + 1}`,
+                senderName: `LoadTest_R${runnerIndex}_${caller.index + 1}`,
                 receiverUid: callee.uid,
                 targetUid: callee.uid,
                 text: 'Load test ping',
                 timestamp: '00:00',
-                id: `lt_${p}_${Date.now()}`
+                id: `lt_r${runnerIndex}_${p}_${Date.now()}`
             });
 
             caller.socket.emit('initiate_call', {
                 callerUid: caller.uid,
                 targetUid: callee.uid,
-                callerName: `LoadTest_${caller.index + 1}`,
+                callerName: `LoadTest_R${runnerIndex}_${caller.index + 1}`,
                 type: 'video'
             });
 
@@ -204,7 +339,7 @@ async function runWave({
     }
 
     if (holdSeconds > 0 && activeClients.length > 0) {
-        console.log(`[Wave ${wave.waveNumber}] Holding ${activeClients.length} live connections for ${holdSeconds}s...`);
+        console.log(`[Runner ${runnerIndex} | Wave ${wave.waveNumber}] Holding ${activeClients.length} live connections for ${holdSeconds}s...`);
         await sleep(holdSeconds * 1000);
     }
 
@@ -222,32 +357,61 @@ async function runWave({
 async function main() {
     const targetUrl = String(process.env.TARGET_URL || 'https://zingtalk.duckdns.org').trim().replace(/\/+$/, '');
     const loadTestSecret = String(process.env.LOAD_TEST_SECRET || process.env.LOAD_TEST_TOKEN || '').trim();
+    const summaryFile = String(process.env.RUNNER_SUMMARY_FILE || '').trim();
+
+    if (!isTargetAllowed(targetUrl)) {
+        const allowedList = Array.from(getAllowedHosts()).join(', ');
+        console.error(`[LoadTest Blocked] Target URL "${targetUrl}" is not in allowed hosts (${allowedList}).`);
+        console.error('[LoadTest Blocked] Add your new owned server hostname to GitHub Secret LOAD_TEST_ALLOWED_HOSTS (comma-separated).');
+        process.exit(1);
+    }
+
+    const share = computeMatrixRunnerShare({
+        totalRequests: process.env.LOAD_USERS ?? 1000,
+        matrixRunners: process.env.MATRIX_RUNNERS ?? 1,
+        runnerIndex: process.env.RUNNER_INDEX ?? 1
+    });
+
+    if (share.count < 1) {
+        console.log(`[Runner ${share.runnerIndex}/${share.matrixRunners}] Assigned 0 requests; skipping.`);
+        return;
+    }
+
+    const testMode = normalizeTestMode(process.env.TEST_MODE || 'full');
+    const explicitTestCalls = process.env.TEST_CALLS;
+    const testCalls = testMode === 'login_only'
+        ? false
+        : String(explicitTestCalls ?? 'true').toLowerCase() !== 'false';
+    const maxErrorPct = parsePositiveInt(process.env.MAX_ERROR_PCT, 0, 0, 99);
 
     const plan = computeLoadWavePlan({
-        totalRequests: process.env.LOAD_USERS ?? 1000,
+        totalRequests: share.count,
         ratePerSec: process.env.RAMP_RATE ?? 1000,
-        batchSize: process.env.BATCH_SIZE ?? 1000
+        batchSize: process.env.BATCH_SIZE ?? 1000,
+        startIndexOffset: share.indexOffset
     });
-    const holdSeconds = parsePositiveInt(process.env.HOLD_SECONDS, 15, 1, 120);
-    const testCalls = String(process.env.TEST_CALLS ?? 'true').toLowerCase() !== 'false';
+    const holdSeconds = parsePositiveInt(process.env.HOLD_SECONDS, 15, 1, MAX_HOLD_SECONDS);
 
     const extraHeaders = {
-        'User-Agent': 'ZingTalk-LoadTest/2.0 (Web Browser)'
+        'User-Agent': `ZingTalk-LoadTest/4.0 (MatrixRunner ${share.runnerIndex}/${share.matrixRunners}; ${testMode})`
     };
     if (loadTestSecret) {
         extraHeaders['X-Load-Test-Secret'] = loadTestSecret;
     }
 
     console.log('==============================================================');
-    console.log('  ZingTalk High-Throughput Cloud Load Test (1k - 40k)');
+    console.log('  ZingTalk Pro Matrix Load Test (1k - 200k | 1-20 IPs)');
     console.log('==============================================================');
     console.log(`  Target Server      : ${targetUrl}`);
-    console.log(`  Total Requests     : ${plan.totalRequests} (Max allowed: 40,000)`);
-    console.log(`  Dispatch Speed     : ${plan.ratePerSec} req/sec`);
-    console.log(`  Wave Concurrency   : ${plan.batchSize} concurrent sockets/wave (${plan.waveCount} wave${plan.waveCount === 1 ? '' : 's'})`);
+    console.log(`  Matrix Runner      : ${share.runnerIndex} / ${share.matrixRunners} (own public IP)`);
+    console.log(`  Scenario Profile   : ${testMode}${testCalls ? ' (login + chat + call)' : ' (login only)'}`);
+    console.log(`  Global Total       : ${share.totalRequests} (Max allowed: ${MAX_TOTAL_REQUESTS.toLocaleString('en-US')})`);
+    console.log(`  This Runner Share  : ${plan.totalRequests} (${plan.waveCount} wave${plan.waveCount === 1 ? '' : 's'})`);
+    console.log(`  Dispatch Speed     : ${plan.ratePerSec} req/sec peak per runner`);
+    console.log(`  Wave Concurrency   : ${plan.batchSize} concurrent sockets/wave`);
     console.log(`  Hold Per Wave      : ${holdSeconds}s`);
+    console.log(`  Circuit Breaker    : ${maxErrorPct > 0 ? `Auto-stop at >=${maxErrorPct}% errors` : 'Disabled'}`);
     console.log(`  X-Load-Test-Secret : ${loadTestSecret ? 'Configured (Header attached)' : 'Not set (optional)'}`);
-    console.log(`  Call + Chat Sim    : ${testCalls ? 'Enabled' : 'Guest Login Only'}`);
     console.log('==============================================================\n');
 
     const globalCounters = {
@@ -256,40 +420,102 @@ async function main() {
         loginSuccessCount: 0,
         callsCompleted: 0,
         chatsDelivered: 0,
-        totalPairsAttempted: 0
+        totalPairsAttempted: 0,
+        dispatchedCount: 0,
+        totalDispatchMs: 0,
+        wavesCompleted: 0,
+        circuitBreakerTripped: false
     };
 
-    const perWaveHold = plan.waveCount > 1 ? Math.min(holdSeconds, 3) : holdSeconds;
+    const runStartedAt = Date.now();
     for (const wave of plan.waves) {
+        const waveRate = getWaveRateForStep({
+            waveNumber: wave.waveNumber,
+            waveCount: plan.waveCount,
+            baseRatePerSec: plan.ratePerSec,
+            testMode
+        });
+
         await runWave({
             wave,
-            ratePerSec: plan.ratePerSec,
-            holdSeconds: perWaveHold,
+            ratePerSec: waveRate,
+            holdSeconds,
             testCalls,
             targetUrl,
             extraHeaders,
+            runnerIndex: share.runnerIndex,
             globalCounters
         });
+        globalCounters.wavesCompleted++;
+
+        if (shouldTripCircuitBreaker({
+            attempted: globalCounters.dispatchedCount,
+            failures: globalCounters.connectFailures,
+            maxErrorPct
+        })) {
+            globalCounters.circuitBreakerTripped = true;
+            console.warn(`[Runner ${share.runnerIndex}] CIRCUIT BREAKER TRIPPED after wave ${wave.waveNumber}: error rate exceeded ${maxErrorPct}%. Stopping remaining waves to protect server.`);
+            break;
+        }
     }
 
-    globalCounters.loginLatenciesMs.sort((a, b) => a - b);
-    const avgLatency = globalCounters.loginLatenciesMs.length
-        ? Math.round(globalCounters.loginLatenciesMs.reduce((a, b) => a + b, 0) / globalCounters.loginLatenciesMs.length)
+    const totalDurationSec = Math.max(0.1, (Date.now() - runStartedAt) / 1000);
+    const latency = computeLatencyStats(globalCounters.loginLatenciesMs);
+    const dispatched = globalCounters.dispatchedCount;
+    const effectiveRps = Math.round(dispatched / Math.max(0.1, globalCounters.totalDispatchMs / 1000));
+    const successRatePct = dispatched > 0
+        ? Math.round((globalCounters.loginSuccessCount / dispatched) * 100)
         : 0;
-    const p95Latency = percentile(globalCounters.loginLatenciesMs, 95);
-    const successRatePct = Math.round((globalCounters.loginSuccessCount / plan.totalRequests) * 100);
+
+    const summary = {
+        runnerIndex: share.runnerIndex,
+        matrixRunners: share.matrixRunners,
+        testMode,
+        targetUrl,
+        assigned: plan.totalRequests,
+        dispatched,
+        wavesCompleted: globalCounters.wavesCompleted,
+        totalWaves: plan.waveCount,
+        loginSuccessCount: globalCounters.loginSuccessCount,
+        connectFailures: globalCounters.connectFailures,
+        successRatePct,
+        effectiveRps,
+        durationSec: Math.round(totalDurationSec * 10) / 10,
+        minLatencyMs: latency.minMs,
+        avgLatencyMs: latency.avgMs,
+        p50LatencyMs: latency.p50Ms,
+        p95LatencyMs: latency.p95Ms,
+        p99LatencyMs: latency.p99Ms,
+        maxLatencyMs: latency.maxMs,
+        chatsDelivered: globalCounters.chatsDelivered,
+        callsCompleted: globalCounters.callsCompleted,
+        totalPairsAttempted: globalCounters.totalPairsAttempted,
+        circuitBreakerTripped: globalCounters.circuitBreakerTripped
+    };
+
+    if (summaryFile) {
+        try {
+            fs.writeFileSync(summaryFile, JSON.stringify(summary, null, 2), 'utf8');
+        } catch (err) {
+            console.warn('[LoadTest] Could not write summary file:', err.message);
+        }
+    }
 
     console.log('\n==============================================================');
-    console.log('  ZingTalk Load Test Report');
+    console.log(`  ZingTalk Load Test Report (Runner ${share.runnerIndex}/${share.matrixRunners})`);
     console.log('==============================================================');
-    console.log(`  Total Dispatched    : ${plan.totalRequests}`);
+    console.log(`  Scenario Profile    : ${testMode}`);
+    console.log(`  Dispatched / Target : ${dispatched} / ${plan.totalRequests} (${globalCounters.wavesCompleted}/${plan.waveCount} waves)`);
     console.log(`  Guest Logins OK     : ${globalCounters.loginSuccessCount} (${successRatePct}%)`);
     console.log(`  Failures / Timeouts : ${globalCounters.connectFailures}`);
-    console.log(`  Avg Login Latency   : ${avgLatency} ms`);
-    console.log(`  P95 Login Latency   : ${p95Latency} ms`);
+    console.log(`  Effective Dispatch  : ~${effectiveRps} req/s`);
+    console.log(`  Latency (ms)        : min=${latency.minMs} avg=${latency.avgMs} p50=${latency.p50Ms} p95=${latency.p95Ms} p99=${latency.p99Ms} max=${latency.maxMs}`);
     if (testCalls) {
         console.log(`  Chats Delivered     : ${globalCounters.chatsDelivered}`);
         console.log(`  Call Handshakes OK  : ${globalCounters.callsCompleted} / ${globalCounters.totalPairsAttempted} pairs`);
+    }
+    if (globalCounters.circuitBreakerTripped) {
+        console.log(`  Circuit Breaker     : TRIPPED (>=${maxErrorPct}% errors)`);
     }
     console.log(`  Verdict             : ${successRatePct >= 95 ? 'PASS - Server handled load cleanly!' : 'DEGRADED - Server approaching capacity limit'}`);
     console.log('==============================================================');
@@ -307,6 +533,17 @@ if (require.main === module) {
 }
 
 module.exports = {
+    MAX_TOTAL_REQUESTS,
+    MAX_MATRIX_RUNNERS,
+    DEFAULT_ALLOWED_HOSTS,
+    VALID_TEST_MODES,
     parsePositiveInt,
+    normalizeTestMode,
+    computeLatencyStats,
+    getAllowedHosts,
+    isTargetAllowed,
+    computeMatrixRunnerShare,
+    getWaveRateForStep,
+    shouldTripCircuitBreaker,
     computeLoadWavePlan
 };
