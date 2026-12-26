@@ -15,7 +15,6 @@
  */
 
 const fs = require('fs');
-const { io } = require('socket.io-client');
 
 const MAX_TOTAL_REQUESTS = 200000;
 const MAX_MATRIX_RUNNERS = 20;
@@ -190,6 +189,7 @@ function computeLoadWavePlan({
 }
 
 async function runWave({
+    ioClient,
     wave,
     ratePerSec,
     holdSeconds,
@@ -199,6 +199,7 @@ async function runWave({
     runnerIndex,
     globalCounters
 }) {
+    const io = ioClient || require('socket.io-client').io;
     const spawnClient = (index) => new Promise((resolve) => {
         const startedAt = Date.now();
         let settled = false;

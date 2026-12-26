@@ -124,7 +124,7 @@ jobs:
               } catch (err) {
                 console.warn(`[Pre-Flight Warning] Could not reach ${targetUrl} via HTTP GET (${err.message}). Proceeding to WebSocket test anyway.`);
               }
-            })();
+            })().then(() => process.exit(0));
           '
 
   load-test:
@@ -179,7 +179,7 @@ jobs:
   summary:
     name: Combined Matrix Report
     needs: [plan, load-test]
-    if: always()
+    if: always() && needs.plan.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Download Runner Summaries

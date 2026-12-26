@@ -131,6 +131,7 @@ test('Mobile and TV clients await native camera permissions, support fallbacks, 
   assert.ok(loadScript.includes('200000'), 'Load test script must allow up to 200,000 safe requests');
   assert.ok(loadScript.includes('X-Load-Test-Secret'), 'Load test script must attach X-Load-Test-Secret when configured');
   assert.ok(loadScript.includes('isTargetAllowed'), 'Load test script must restrict target URLs to ZingTalk hosts');
+  assert.equal(/^const\s+\{\s*io\s*\}\s*=\s*require\(['"]socket\.io-client['"]\)/m.test(loadScript), false, 'Load test script must lazy-load socket.io-client so plan job can require helpers without node_modules');
   const loadWorkflow = fs.readFileSync(path.resolve('.github/workflows/load-test.yml'), 'utf8');
   assert.ok(loadWorkflow.includes('workflow_dispatch'), 'Load test workflow must be manual-only');
   assert.ok(loadWorkflow.includes("default: '1000'"), 'Load test workflow must default to 1000 starting load/rate');
